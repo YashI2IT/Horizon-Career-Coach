@@ -6,7 +6,6 @@ import { revalidatePath } from "next/cache";
 import { generateAIInsights } from "./dashboard";
 import { checkUser } from "@/lib/checkUser";
 
-
 export async function updateUser(data) {
   const { userId } = await auth();
   if (!userId) throw new Error("Unauthorized");

@@ -5,7 +5,9 @@ import { auth } from "@clerk/nextjs/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+
+// Use the most compatible model
+const model = genAI.getGenerativeModel({ model: "gemini-pro" });
 
 const REQUIRED_FIELDS = [
   "salaryRanges",
@@ -16,6 +18,44 @@ const REQUIRED_FIELDS = [
   "keyTrends",
   "recommendedSkills",
 ];
+
+// Fallback data for when AI is unavailable
+const getFallbackInsights = (industry) => {
+  return {
+    salaryRanges: [
+      { role: "Entry Level", min: 45000, max: 65000, median: 55000, location: "Remote" },
+      { role: "Mid Level", min: 65000, max: 95000, median: 80000, location: "Remote" },
+      { role: "Senior Level", min: 95000, max: 140000, median: 115000, location: "Remote" },
+      { role: "Lead/Manager", min: 120000, max: 180000, median: 150000, location: "Remote" },
+      { role: "Director", min: 160000, max: 250000, median: 200000, location: "Remote" }
+    ],
+    growthRate: 5.2,
+    demandLevel: "HIGH",
+    topSkills: ["Communication", "Problem Solving", "Leadership", "Technical Skills", "Adaptability"],
+    marketOutlook: "POSITIVE",
+    keyTrends: ["Remote Work", "AI Integration", "Digital Transformation", "Sustainability", "Data-Driven Decisions"],
+    recommendedSkills: ["Digital Literacy", "Data Analysis", "Project Management", "Communication", "Continuous Learning"]
+  };
+};
+
+// Enhanced retry function
+const retryWithBackoff = async (fn, maxRetries = 2, baseDelay = 500) => {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      console.log(`AI API attempt ${attempt} failed:`, error.message);
+      
+      if (attempt === maxRetries) {
+        throw error;
+      }
+      
+      const delay = baseDelay * attempt + Math.random() * 500;
+      console.log(`Retrying in ${delay}ms... (attempt ${attempt}/${maxRetries})`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+};
 
 export const generateAIInsights = async (industry) => {
   const basePrompt = `
@@ -39,58 +79,50 @@ export const generateAIInsights = async (industry) => {
     - Include at least 5 items for topSkills, keyTrends, and recommendedSkills.
   `;
 
-  const result = await model.generateContent(basePrompt);
-  let text = result.response?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-
-  if (!text) throw new Error("Gemini returned empty response");
-
-  // Clean JSON fences if any
-  text = text.replace(/```(?:json)?|```/g, "").trim();
-
-  let insights;
   try {
-    insights = JSON.parse(text);
-  } catch (err) {
-    console.error("Failed to parse AI response:", text);
-    throw new Error("AI returned invalid JSON");
-  }
+    return await retryWithBackoff(async () => {
+      const result = await model.generateContent(basePrompt);
+      let text = result.response?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
 
-  // Validate & repair missing fields
-  for (const field of REQUIRED_FIELDS) {
-    if (!(field in insights)) {
-      console.warn(` Missing field: ${field}, re-prompting Gemini...`);
+      if (!text) throw new Error("Gemini returned empty response");
 
-      const repairPrompt = `
-        The previous response for ${industry} industry was missing "${field}".
-        Return ONLY valid JSON with ALL required fields: ${REQUIRED_FIELDS.join(
-          ", "
-        )}.
-        Ensure "${field}" is included properly.
-      `;
+      // Clean JSON fences if any
+      text = text.replace(/```(?:json)?|```/g, "").trim();
 
-      const repairResult = await model.generateContent(repairPrompt);
-      let repairText =
-        repairResult.response?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      repairText = repairText.replace(/```(?:json)?|```/g, "").trim();
-
+      let insights;
       try {
-        insights = JSON.parse(repairText);
+        insights = JSON.parse(text);
       } catch (err) {
-        console.error("Repair response invalid JSON:", repairText);
-        throw new Error("Gemini failed to repair missing fields");
+        console.error("Failed to parse AI response:", text);
+        throw new Error("AI returned invalid JSON");
       }
-    }
-  }
 
-  // Convert enum values to match Prisma schema
-  if (insights.demandLevel) {
-    insights.demandLevel = insights.demandLevel.toUpperCase();
-  }
-  if (insights.marketOutlook) {
-    insights.marketOutlook = insights.marketOutlook.toUpperCase();
-  }
+      // Validate & repair missing fields
+      for (const field of REQUIRED_FIELDS) {
+        if (!(field in insights)) {
+          console.warn(`Missing field: ${field}, using fallback...`);
+          const fallback = getFallbackInsights(industry);
+          insights[field] = fallback[field];
+        }
+      }
 
-  return insights;
+      // Convert enum values to match Prisma schema
+      if (insights.demandLevel) {
+        insights.demandLevel = insights.demandLevel.toUpperCase();
+      }
+      if (insights.marketOutlook) {
+        insights.marketOutlook = insights.marketOutlook.toUpperCase();
+      }
+
+      return insights;
+    });
+  } catch (error) {
+    console.error("AI insights generation failed after retries:", error.message);
+    console.log("Using fallback insights for", industry);
+    
+    // Return fallback data when AI is completely unavailable
+    return getFallbackInsights(industry);
+  }
 }
 
 export async function getIndustryInsights() {
@@ -109,17 +141,33 @@ export async function getIndustryInsights() {
     if (!user.industry)
       throw new Error("User industry is not defined, cannot generate insights");
 
-    const insights = await generateAIInsights(user.industry);
+    try {
+      const insights = await generateAIInsights(user.industry);
 
-    const industryInsight = await db.industryInsight.create({
-      data: {
-        industry: user.industry,
-        ...insights,
-        nextUpdate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-      },
-    });
+      const industryInsight = await db.industryInsight.create({
+        data: {
+          industry: user.industry,
+          ...insights,
+          nextUpdate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        },
+      });
 
-    return industryInsight;
+      return industryInsight;
+    } catch (error) {
+      console.error("Failed to generate insights:", error.message);
+      // Still create the insight with fallback data
+      const fallbackInsights = getFallbackInsights(user.industry);
+      
+      const industryInsight = await db.industryInsight.create({
+        data: {
+          industry: user.industry,
+          ...fallbackInsights,
+          nextUpdate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        },
+      });
+
+      return industryInsight;
+    }
   }
 
   return user.industryInsight;
